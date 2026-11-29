@@ -6,7 +6,10 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -18,4 +21,7 @@ jobs:
           python-version: "3.11"
       - run: uv --version && python --version
       - run: uv sync --extra dev --locked --python 3.11
-      - run: uv run pytest
+      - run: uv run python -m compileall -q scripts src tests
+      - run: uv run --extra dev pytest
+      - run: uv run python scripts/setup_demo.py
+      - run: uv run python scripts/catalog_server.py --help

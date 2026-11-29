@@ -4,47 +4,83 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
-from scan_media import sha256
+from file_safety import destination_within, validate_file
 
 
 def apply_actions(manifest: dict[str, object], actions: list[dict[str, object]], recovery_root: Path, execute: bool) -> Path:
     """Apply a supplied subset of a manifest's actions, always recoverably."""
     source_root = Path(manifest["source_root"]).resolve(strict=True)
-    run_root = recovery_root / str(manifest["plan_id"])
-    if not execute:
-        print(f"Dry run: {len(actions)} files would move to {run_root}")
-        print("Re-run with --apply to perform the recoverable move.")
-        return run_root
+    plan_id = str(manifest["plan_id"])
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", plan_id):
+        raise ValueError("Invalid cleanup plan ID.")
+    recovery_root = recovery_root.resolve()
+    if recovery_root == source_root or source_root in recovery_root.parents:
+        raise ValueError("Recovery must be outside the source library.")
+    run_root = recovery_root / plan_id
+
+    # Validate every member of every affected group, especially the kept copy.
+    groups = {group["id"]: group for group in manifest.get("groups", [])}
+    active_ids = {action["group_id"] for action in actions}
+    if not active_ids <= groups.keys():
+        raise ValueError("Move actions must belong to groups in this manifest.")
+    members = {}
+    for identifier in active_ids:
+        for member in groups[identifier]["members"]:
+            if not member.get("sha256"):
+                raise ValueError("Content hashes are required for every affected copy and keeper. Rescan with --hash.")
+            path = validate_file(Path(member["path"]), source_root, member["size_bytes"], member["sha256"])
+            if Path(member["relative_path"]) != path.relative_to(source_root):
+                raise ValueError("Member path does not match its relative path.")
+            if path in members:
+                raise ValueError("A file belongs to more than one affected group.")
+            members[path] = (identifier, member)
 
     prepared: list[tuple[Path, Path, dict[str, object]]] = []
+    selected_sources: set[Path] = set()
     for action in actions:
-        source = Path(action["source_path"]).resolve(strict=True)
-        try:
-            relative = source.relative_to(source_root)
-        except ValueError as error:
-            raise ValueError(f"Refusing a path outside the source library: {source}") from error
-        if source.stat().st_size != action["expected_size_bytes"]:
-            raise ValueError(f"File changed since analysis: {source}")
-        expected_hash = action.get("expected_sha256")
-        if expected_hash and sha256(source) != expected_hash:
-            raise ValueError(f"File content changed since analysis: {source}")
-        destination = run_root / relative
-        if destination.exists():
-            raise FileExistsError(f"Recovery destination already exists: {destination}")
+        source = validate_file(Path(action["source_path"]), source_root, action["expected_size_bytes"], action.get("expected_sha256"))
+        relative = source.relative_to(source_root)
+        if Path(action["relative_path"]) != relative:
+            raise ValueError("Action path does not match its relative path.")
+        if source not in members or members[source][0] != action["group_id"]:
+            raise ValueError("Action is not a member of its declared group.")
+        member = members[source][1]
+        if action.get("expected_sha256") != member["sha256"] or action["expected_size_bytes"] != member["size_bytes"]:
+            raise ValueError("Action content does not match the reviewed group.")
+        if source in selected_sources:
+            raise ValueError("A cleanup action selects the same file twice.")
+        selected_sources.add(source)
+        destination = destination_within(run_root / relative, run_root)
         prepared.append((source, destination, action))
+
+    if not execute:
+        print(f"Dry run: {len(actions)} files would move to {run_root}")
+        print("No files moved. Execution requires explicit approval.")
+        return run_root
+    if not prepared:
+        print("No files selected for recovery. Nothing changed.")
+        return run_root
+    # Reserve this run before any move. Concurrent/repeated approvals cannot reuse it.
+    run_root.mkdir(parents=True, exist_ok=False)
 
     moved: list[dict[str, str]] = []
 
     def write_log() -> None:
         log = {"created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "moves": moved}
-        (run_root / "undo_log.json").write_text(json.dumps(log, indent=2) + "\n", encoding="utf-8")
+        temporary = run_root / "undo_log.json.tmp"
+        temporary.write_text(json.dumps(log, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(run_root / "undo_log.json")
 
+    write_log()
     try:
-        for source, destination, _ in prepared:
+        for source, destination, action in prepared:
+            validate_file(source, source_root, action["expected_size_bytes"], action["expected_sha256"])
+            destination_within(destination, run_root)
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(source), str(destination))
             moved.append({"source": str(source), "recovery_path": str(destination)})

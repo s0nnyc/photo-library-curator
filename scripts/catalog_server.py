@@ -11,11 +11,12 @@ import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
-import numpy as np
-import open_clip
-import torch
+if TYPE_CHECKING:
+    import numpy as np
+    import torch
 from PIL import Image, UnidentifiedImageError
 from pillow_heif import register_heif_opener
 
@@ -116,8 +117,23 @@ class SemanticSearch:
     def load(self) -> None:
         if self.model is not None:
             return
+        project = Path(__file__).resolve().parents[1]
+        os.environ.setdefault("HF_HOME", str(project / ".cache" / "huggingface"))
+        try:
+            import numpy as np
+            import open_clip
+            import torch
+        except ImportError as error:
+            raise ValueError(
+                "Local AI needs the optional packages. Run uv sync --extra vision, "
+                "then embed_images.py for this catalogue. Filename search works without AI."
+            ) from error
         with sqlite3.connect(self.database) as connection:
             scan_id = latest_scan(connection)
+            if not connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'image_embeddings'"
+            ).fetchone():
+                raise ValueError("No image embeddings are available. Run embed_images.py --database for this catalogue first.")
             model_id = connection.execute(
                 "SELECT model_name FROM image_embeddings WHERE scan_id = ? ORDER BY computed_at DESC LIMIT 1", [scan_id]
             ).fetchone()
@@ -135,24 +151,27 @@ class SemanticSearch:
                 """,
                 [scan_id, model_id[0]],
             ).fetchall()
-        project = Path(__file__).resolve().parents[1]
-        os.environ.setdefault("HF_HOME", str(project / ".cache" / "huggingface"))
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model, _, _ = open_clip.create_model_and_transforms(model_name, pretrained=pretrained)
-        self.model = model.to(self.device).eval()
-        self.tokenizer = open_clip.get_tokenizer(model_name)
+        from vision_model import load_model
+        model, _, _ = load_model(model_name, pretrained)
+        loaded_model = model.to(self.device).eval()
+        tokenizer = open_clip.get_tokenizer(model_name)
         self.items = [
             {"relative_path": row[0], "kind": "image", "captured_at": row[1], "width": row[2], "height": row[3],
              "size_bytes": row[4], "camera": " ".join(part for part in row[5:7] if part)}
             for row in rows
         ]
         self.vectors = np.vstack([np.frombuffer(row[8], dtype=np.float32, count=row[7]) for row in rows])
+        self.tokenizer = tokenizer
+        self.model = loaded_model
 
     def search(self, query: str, limit: int = PAGE_SIZE) -> list[dict[str, object]]:
         if not query.strip():
             return []
         with self.lock:
             self.load()
+            import numpy as np
+            import torch
             assert self.model is not None and self.tokenizer is not None and self.device is not None and self.vectors is not None
             tokens = self.tokenizer([query]).to(self.device)
             with torch.inference_mode():
@@ -165,7 +184,7 @@ class SemanticSearch:
 
 PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Photo Library Curator — catalogue</title>
 <style>
-body{background:#111820;color:#eaf0f5;font:16px/1.4 system-ui,sans-serif;max-width:1500px;margin:0 auto;padding:2rem}h1{margin-bottom:.2rem}.meta{color:#b8c5d1}.controls{display:flex;gap:.7rem;flex-wrap:wrap;margin:1.5rem 0}.controls input,.controls select,.controls button,#more{font:inherit;padding:.55rem}.controls input{min-width:260px}.notice{padding:1rem;background:#1d2a37;border-left:4px solid #58a6d6}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:1rem}.card{background:#1b2631;border:1px solid #3d4d5c;border-radius:.4rem;overflow:hidden}.card img,.video{width:100%;height:170px;object-fit:contain;background:#0d1218;display:block}.video{display:grid;place-items:center;color:#aebdca}.card div{padding:.6rem;overflow-wrap:anywhere}.card code,.card small{display:block;font-size:.75rem;margin-top:.25rem}.card small{color:#bac7d3}#more{display:block;margin:1.5rem auto}.hidden{display:none}
+body{background:#111820;color:#eaf0f5;font:16px/1.4 system-ui,sans-serif;max-width:1500px;margin:0 auto;padding:2rem}h1{margin-bottom:.2rem}.meta{color:#b8c5d1}.controls{display:flex;gap:.7rem;flex-wrap:wrap;margin:1.5rem 0}.controls input,.controls select,.controls button,#more{font:inherit;padding:.55rem}.controls input{min-width:260px}.notice{padding:1rem;background:#1d2a37;border-left:4px solid #58a6d6}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:1rem}.card{background:#1b2631;border:1px solid #3d4d5c;border-radius:.4rem;overflow:hidden}.card img,.video{width:100%;height:170px;object-fit:contain;background:#0d1218;display:block}.video{display:grid;place-items:center;color:#aebdca}.card div{padding:.6rem;overflow-wrap:anywhere}.card code,.card small{display:block;font-size:.75rem;margin-top:.25rem}.card small{color:#bac7d3}#more{display:block;margin:1.5rem auto}#more.hidden{display:none}
 </style></head><body><h1>Virtual photo library</h1><p class="meta" id="summary">Loading catalogue…</p><div class="notice">Browse without changing your folder structure. Thumbnails are generated locally and source files remain read-only.</div>
 <div class="controls"><input id="search" placeholder="Search file or folder name"><select id="year"><option value="">All years</option></select><select id="kind"><option value="">Photos and videos</option><option value="image">Photos</option><option value="video">Videos</option></select><button id="apply">Search</button></div><div class="controls"><input id="semantic" placeholder="Describe a photo, e.g. football or sunset"><button id="semantic-apply">Find with local AI</button><small id="semantic-status"></small></div><main class="grid" id="grid"></main><button id="more" class="hidden">Load more</button>
 <script>

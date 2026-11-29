@@ -9,6 +9,10 @@ from pathlib import Path
 import numpy as np
 
 
+def table_text(value: str) -> str:
+    return value.replace("|", "\\|")
+
+
 def latest_scan_id(connection: sqlite3.Connection) -> int:
     row = connection.execute(
         "SELECT scan_id FROM scan_runs WHERE completed_at IS NOT NULL ORDER BY scan_id DESC LIMIT 1"
@@ -78,7 +82,7 @@ def create_report(database: Path, report: Path, threshold: float) -> None:
         "| Similarity | First file | Second file |",
         "| ---: | --- | --- |",
         *[
-            f"| {score:.4f} | `{first_path.replace('|', '\\|')}` | `{second_path.replace('|', '\\|')}` |"
+            f"| {score:.4f} | `{table_text(first_path)}` | `{table_text(second_path)}` |"
             for score, first_path, second_path in candidates
         ],
         "",
@@ -89,7 +93,7 @@ def create_report(database: Path, report: Path, threshold: float) -> None:
         "| File | Error |",
         "| --- | --- |",
         *[
-            f"| `{path.replace('|', '\\|')}` | {error.replace('|', '\\|')} |"
+            f"| `{table_text(path)}` | {table_text(error)} |"
             for path, error in failures
         ],
     ]

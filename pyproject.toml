@@ -19,6 +19,7 @@ dev = ["numpy>=2,<3", "pytest>=8,<9"]
 vision = [
   "numpy>=2,<3",
   "open-clip-torch>=3,<4",
+  "safetensors>=0.8,<1",
   "torch>=2.11,<2.12",
   "torchvision>=0.26,<0.27",
 ]

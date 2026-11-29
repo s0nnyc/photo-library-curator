@@ -70,6 +70,7 @@ h1 {{ margin-bottom:.25rem; }} .meta,.group h2 span,small {{ color:#b8c5d1; }} .
 {''.join(sections)}
 <script>
 const groups = {embedded_groups};
+const planId = {json.dumps(plan['plan_id'])};
 const choices = Object.fromEntries(groups.map(group => [group.id, group.recommended_keeper]));
 let reviewMode = false;
 const summary = document.querySelector('#summary'); const message = document.querySelector('#message'); const approve = document.querySelector('#approve');
@@ -101,9 +102,11 @@ approve.addEventListener('click', async () => {{
   if (!confirm('Move the marked files to the recovery folder? They will not be permanently deleted.')) return;
   approve.disabled = true; message.textContent = 'Validating files and moving them to recovery…';
   try {{
-    const response = await fetch('/api/approve-cleanup', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{choices}})}});
+    const response = await fetch('/api/approve-cleanup', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{choices, plan_id:planId}})}});
     const result = await response.json(); if (!response.ok) throw new Error(result.error || 'Approval failed');
     message.textContent = `Moved ${{result.moved}} files to ${{result.recovery_root}}. Undo log created there.`;
+    document.querySelector('.notice').textContent = 'Cleanup complete. Marked files were moved to recovery; an undo log records every move.';
+    document.querySelectorAll('button').forEach(button => {{ button.disabled = true; }});
   }} catch (error) {{ message.textContent = `Nothing further moved: ${{error.message}}`; approve.disabled = false; }}
 }});
 update();

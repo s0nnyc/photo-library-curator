@@ -1,18 +1,22 @@
-"""Create local GPU image embeddings for a completed photo-library scan."""
+"""Create local image embeddings on CPU or CUDA for a completed scan."""
 
 from __future__ import annotations
 
 import argparse
 import os
 import sqlite3
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Hugging Face reads cache settings when its modules are imported.
+os.environ.setdefault("HF_HOME", str(Path(__file__).resolve().parents[1] / ".cache" / "huggingface"))
+
 import numpy as np
-import open_clip
 import torch
 from PIL import Image, UnidentifiedImageError
 from pillow_heif import register_heif_opener
+from vision_model import load_model
 
 register_heif_opener()
 
@@ -93,7 +97,8 @@ def save_batch(
     if not paths:
         return 0
     image_batch = torch.stack(tensors).to(device)
-    with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.float16):
+    precision = torch.autocast(device_type="cuda", dtype=torch.float16) if device.type == "cuda" else nullcontext()
+    with torch.inference_mode(), precision:
         vectors = model.encode_image(image_batch)
         vectors = vectors / vectors.norm(dim=-1, keepdim=True)
     vectors = vectors.float().cpu().numpy()
@@ -117,14 +122,16 @@ def record_failure(connection: sqlite3.Connection, scan_id: int, path: str, mode
     connection.commit()
 
 
-def embed(database: Path, batch_size: int, limit: int | None) -> None:
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA is not available. The local GPU runtime was not detected.")
+def embed(database: Path, batch_size: int, limit: int | None, device_name: str = "auto") -> None:
+    if device_name not in {"auto", "cpu", "cuda"}:
+        raise ValueError("Device must be auto, cpu, or cuda.")
+    if device_name == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA is not available. Use --device cpu or install a CUDA-enabled PyTorch runtime.")
 
-    project_root = Path(__file__).resolve().parents[1]
-    os.environ.setdefault("HF_HOME", str(project_root / ".cache" / "huggingface"))
     model_id = f"{MODEL_NAME}:{PRETRAINED_TAG}"
-    device = torch.device("cuda")
+    if device_name == "auto":
+        device_name = "cuda" if torch.cuda.is_available() else "cpu"
+    device = torch.device(device_name)
 
     with sqlite3.connect(database) as connection:
         connection.execute("PRAGMA foreign_keys = ON")
@@ -135,9 +142,10 @@ def embed(database: Path, batch_size: int, limit: int | None) -> None:
             print("No unembedded images found for the latest scan.")
             return
 
-        print(f"Loading {MODEL_NAME} on {torch.cuda.get_device_name(0)}.", flush=True)
+        device_label = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
+        print(f"Loading {MODEL_NAME} on {device_label}.", flush=True)
         print(f"Embedding {len(paths):,} images from scan {scan_id}; source images remain read-only.", flush=True)
-        model, _, preprocess = open_clip.create_model_and_transforms(MODEL_NAME, pretrained=PRETRAINED_TAG)
+        model, _, preprocess = load_model(MODEL_NAME, PRETRAINED_TAG)
         model = model.to(device).eval()
 
         completed = 0
@@ -170,10 +178,11 @@ def main() -> None:
     parser.add_argument("--database", type=Path, default=project_root / "data" / "photo_catalogue.db")
     parser.add_argument("--batch-size", type=int, default=64, help="Images per GPU inference batch")
     parser.add_argument("--limit", type=int, help="Embed only this many images, for a small test run")
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto", help="Use CUDA when available, otherwise CPU")
     args = parser.parse_args()
     if args.batch_size < 1:
         parser.error("--batch-size must be positive")
-    embed(args.database, args.batch_size, args.limit)
+    embed(args.database, args.batch_size, args.limit, args.device)
 
 
 if __name__ == "__main__":
