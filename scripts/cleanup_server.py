@@ -49,11 +49,16 @@ def create_server(manifest_path: Path, directory: Path, host: str = "127.0.0.1",
                 source = Path(plan["source_root"]).resolve(strict=True)
                 recovery = source.parent / f"{source.name}-photo-curator-recovery"
                 run_root = apply_actions(plan, actions, recovery, execute=True)
-                self.send_json(HTTPStatus.OK, {"moved": len(actions), "recovery_root": str(run_root)})
+                status = HTTPStatus.OK
+                result = {"moved": len(actions), "recovery_root": str(run_root)}
             except (ValueError, FileNotFoundError, OSError, json.JSONDecodeError) as error:
-                self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                status = HTTPStatus.BAD_REQUEST
+                result = {"error": str(error)}
             finally:
                 approval_lock.release()
+            # Once a client receives a complete response, this operation is
+            # finished. Do not retain the move lock while transmitting it.
+            self.send_json(status, result)
 
     if not directory.joinpath("index.html").is_file():
         raise ValueError("Approval page is missing.")

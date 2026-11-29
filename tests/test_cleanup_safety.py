@@ -265,7 +265,7 @@ def test_every_python_source_compiles_on_supported_runtime():
             compile(path.read_text(encoding="utf-8"), str(path), "exec")
 
 
-def test_browser_approval_requires_local_origin_and_exact_plan(demo):
+def test_browser_approval_requires_local_origin_and_exact_plan(demo, monkeypatch):
     root, plan = demo
     manifest = root / "plan.json"
     manifest.write_text(json.dumps(plan))
@@ -273,6 +273,17 @@ def test_browser_approval_requires_local_origin_and_exact_plan(demo):
     page.mkdir()
     (page / "index.html").write_text("Review")
     server = create_server(manifest, page, port=0)
+    resume_response = threading.Event()
+    send_json = server.RequestHandlerClass.send_json
+
+    def pause_after_stale_response(handler, status, payload):
+        send_json(handler, status, payload)
+        if status == 400 and payload.get("error", "").startswith("Approval does not match"):
+            # Reproduce a slow handler after its client has received a complete
+            # response. A subsequent request must not see a stale cleanup lock.
+            resume_response.wait(timeout=5)
+
+    monkeypatch.setattr(server.RequestHandlerClass, "send_json", pause_after_stale_response)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
     origin = f"http://127.0.0.1:{server.server_port}"
@@ -291,12 +302,14 @@ def test_browser_approval_requires_local_origin_and_exact_plan(demo):
         assert post(payload, origin, "text/plain")[0] == 415
         assert post({"plan_id": "stale", "choices": {}}, origin)[0] == 400
         assert post({"plan_id": plan["plan_id"], "choices": {"unknown": "keep_all"}}, origin)[0] == 400
+        resume_response.set()
         assert len(list((root / "library").iterdir())) == 5
         status, result = post(payload, origin)
         assert status == 200 and result["moved"] == 2
         assert len(list((root / "library").iterdir())) == 3
         assert post(payload, origin)[0] == 400
     finally:
+        resume_response.set()
         server.shutdown()
         worker.join(timeout=5)
         server.server_close()
