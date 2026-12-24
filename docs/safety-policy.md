@@ -32,7 +32,8 @@ confirmed **Keep one** group, but it cannot operate on files.
 
 The normal workflow uses only high-confidence visual matches and exact content
 duplicates. It automatically chooses the keeper with the highest resolution,
-then largest file size. Before every browser-approved recovery move, it
+then largest file size. RAW files are left out of visual matching, because only
+their small preview can be read. Before every browser-approved recovery move, it
 validates the file size and hash and writes an undo log after every move.
 
 All members of every affected group, including the keeper, are validated before
@@ -62,7 +63,11 @@ an entire group, and no automatic operation permanently deletes files.
 
 Organisation starts with a dry run. `--apply` records each approved move with
 original and destination paths in a sibling undo log. It never overwrites an
-existing destination.
+existing destination, including one that differs only in letter case.
+
+`undo_moves.py` reads such a log and moves the files back. It starts with a dry
+run, requires `--apply`, accepts only paths inside the library and its recovery
+folder, and skips and reports a file whose original place is occupied.
 
 The organiser validates size and scan modification time, or SHA-256 when the
 scan contains hashes, before moves. An enriched catalogue with no GPS-tagged

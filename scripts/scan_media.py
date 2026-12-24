@@ -6,11 +6,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
+import unicodedata
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 
@@ -19,8 +21,14 @@ from pillow_heif import register_heif_opener
 
 register_heif_opener()
 
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".gif", ".tif", ".tiff"}
+RAW_EXTENSIONS = {".dng", ".nef", ".cr2", ".cr3", ".arw", ".raf", ".orf", ".rw2", ".pef", ".srw"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".gif", ".tif", ".tiff"} | RAW_EXTENSIONS
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".avi", ".mkv", ".webm"}
+SIDECAR_EXTENSIONS = {".aae", ".xmp"}
+# Matches 20230805, 2023-08-05 and 2023_08_05, but not digits inside a longer number.
+FILENAME_DATE = re.compile(r"(?<!\d)((?:19|20)\d{2})([-_.]?)(\d{2})\2(\d{2})(?!\d)")
+# An optional clock time straight after the date: _153000, " at 10.11.12", -101010, _153000123.
+FILENAME_TIME = re.compile(r"(?:[-_ T]| at )(\d{2})([-_.:]?)(\d{2})\2(\d{2})(?:\d{3})?(?!\d)")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS scan_runs (
@@ -63,16 +71,17 @@ def media_kind(extension: str) -> str:
         return "image"
     if extension in VIDEO_EXTENSIONS:
         return "video"
-    if extension == ".aae":
+    if extension in SIDECAR_EXTENSIONS:
         return "sidecar"
     return "other"
 
 
 def filename_group(filename: str, kind: str) -> str:
-    name = filename.lower()
+    # macOS may store accents as separate characters; compare one form only.
+    name = unicodedata.normalize("NFC", filename).lower()
     if kind == "sidecar":
-        return "iphone_edit_sidecar"
-    if "screenshot" in name or name.startswith("screen shot"):
+        return "iphone_edit_sidecar" if name.endswith(".aae") else "edit_sidecar"
+    if "screenshot" in name or "snímka obrazovky" in name or name.startswith("screen shot"):
         return "screenshot"
     if name.startswith(("signal-", "whatsapp", "telegram")):
         return "messaging_export"
@@ -90,25 +99,48 @@ def iso_from_exif(value: object) -> str | None:
         return None
 
 
+def date_from_filename(filename: str) -> str | None:
+    """Return a plausible date written in a file name, with its time when present."""
+    for match in FILENAME_DATE.finditer(filename):
+        clock = FILENAME_TIME.match(filename, match.end())
+        day = [int(match.group(part)) for part in (1, 3, 4)]
+        time = [int(clock.group(part)) for part in (1, 3, 4)] if clock else []
+        for values in ([*day, *time], day):
+            try:
+                found = datetime(*values)
+            except ValueError:
+                continue
+            if 1990 <= found.year and found <= datetime.now() + timedelta(days=1):
+                return found.isoformat()
+    return None
+
+
 def image_metadata(path: Path) -> tuple[str | None, int | None, int | None, str | None, str | None, str | None]:
     """Return capture time, dimensions, camera, and any safe-to-report decoder error."""
     try:
         with Image.open(path) as image:
             exif = image.getexif()
-            captured_at = next(
-                (iso_from_exif(exif.get(tag)) for tag in (36867, 36868, 306) if iso_from_exif(exif.get(tag))),
-                None,
+            # DateTimeOriginal and DateTimeDigitized live in the nested Exif block.
+            # DateTime (306) is the last change, so a date in the file name beats it.
+            details = exif.get_ifd(34665)
+            captured_at = (
+                iso_from_exif(details.get(36867))
+                or iso_from_exif(details.get(36868))
+                or date_from_filename(path.name)
+                or iso_from_exif(exif.get(306))
             )
+            # Pillow opens the small preview inside a RAW file, not the full photo.
+            raw = path.suffix.lower() in RAW_EXTENSIONS
             return (
                 captured_at,
-                image.width,
-                image.height,
+                None if raw else image.width,
+                None if raw else image.height,
                 str(exif.get(271)) if exif.get(271) else None,
                 str(exif.get(272)) if exif.get(272) else None,
                 None,
             )
     except (OSError, UnidentifiedImageError, ValueError) as error:
-        return None, None, None, None, None, f"{type(error).__name__}: {error}"
+        return date_from_filename(path.name), None, None, None, None, f"{type(error).__name__}: {error}"
 
 
 def video_metadata(path: Path) -> tuple[str | None, int | None, int | None, float | None, str | None]:
@@ -123,9 +155,9 @@ def video_metadata(path: Path) -> tuple[str | None, int | None, int | None, floa
         stream = next((item for item in result.get("streams", []) if item.get("width")), {})
         duration = result.get("format", {}).get("duration")
         created = result.get("format", {}).get("tags", {}).get("creation_time")
-        return created, stream.get("width"), stream.get("height"), float(duration) if duration else None, None
+        return created or date_from_filename(path.name), stream.get("width"), stream.get("height"), float(duration) if duration else None, None
     except (subprocess.SubprocessError, json.JSONDecodeError, OSError, ValueError) as error:
-        return None, None, None, None, f"{type(error).__name__}: {error}"
+        return date_from_filename(path.name), None, None, None, f"{type(error).__name__}: {error}"
 
 
 def sha256(path: Path) -> str:

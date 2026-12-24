@@ -1,48 +1,154 @@
-"""Automatically reorganize a scanned library by media type, date, and offline location."""
+"""Automatically reorganize a scanned library by media type, date, and album or offline location."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sqlite3
+import unicodedata
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
 from file_safety import destination_within, latest_scan_for_source, validate_file
+from scan_media import IMAGE_EXTENSIONS, RAW_EXTENSIONS, SIDECAR_EXTENSIONS, VIDEO_EXTENSIONS
 
 
 def safe_name(value: str) -> str:
     return "".join("_" if character in '/\\\0' else character for character in value).strip() or "Unknown"
 
 
-def unique_destination(directory: Path, filename: str, occupied: set[Path], current: Path) -> Path:
-    candidate = directory / filename
-    stem, suffix = Path(filename).stem, Path(filename).suffix
-    number = 2
-    while candidate in occupied or (candidate.exists() and candidate != current):
-        candidate = directory / f"{stem}__{number}{suffix}"
+# Folder names that devices, apps and this organiser create; they are not albums.
+GENERIC_FOLDERS = {
+    "camera", "camera roll", "dcim", "download", "downloads", "edits and sidecars", "empty files",
+    "images", "movies", "no location", "other files", "photos", "pictures", "screenshots", "sent",
+    "unknown date", "videos", "whatsapp", "whatsapp images", "whatsapp video", "media",
+    "fotky", "fotoaparát", "obrázky", "snímky obrazovky", "stiahnuté", "videá",
+}
+CAMERA_FOLDER = re.compile(r"\d{3}[a-z0-9_]{5}")  # 100APPLE, 101CANON, 102_PANA
+DATE_FOLDER = re.compile(r"[\d\s._-]+")  # 2019, 2019-07, 07
+PLACE_FOLDER = re.compile(r"(.+) \(([A-Z]{2})\)")  # Bratislava (SK), written by this organiser
+LIVE_PHOTO_SECONDS = 5
+
+
+def is_generic(folder: str) -> bool:
+    name = unicodedata.normalize("NFC", folder).casefold().strip()
+    return name in GENERIC_FOLDERS or bool(CAMERA_FOLDER.fullmatch(name) or DATE_FOLDER.fullmatch(name))
+
+
+def album_folders(relative_path: Path) -> tuple[str, ...]:
+    """Return the folders a person named, without device, date and place folders."""
+    folders = relative_path.parts[:-1]
+    if len(folders) >= 2 and folders[0] in {"Photos", "Videos"} and re.fullmatch(r"\d{4}|Unknown date", folders[1]):
+        # Already organised: a place label is ours, anything else is an album.
+        folders = folders[2:]
+        if folders and PLACE_FOLDER.fullmatch(folders[0]):
+            folders = folders[1:]
+    albums = [folder for folder in folders if not is_generic(folder)]
+    if albums and (place := PLACE_FOLDER.fullmatch(albums[0])):
+        # An album called "Trip (SK)" must not look like a place label next time.
+        albums[0] = f"{place[1]} - {place[2]}"
+    return tuple(albums)
+
+
+def base_name(filename: str) -> str:
+    """Return the shared part of related names: IMG_1.HEIC, IMG_1.MOV, IMG_1.NEF.xmp."""
+    path = Path(filename)
+    if path.suffix.lower() in SIDECAR_EXTENSIONS and Path(path.stem).suffix.lower() in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
+        return Path(path.stem).stem
+    return path.stem
+
+
+def path_key(path: Path) -> str:
+    """Compare names as Windows and macOS do, where IMG.JPG and img.jpg are one file."""
+    return unicodedata.normalize("NFC", str(path)).casefold()
+
+
+def unique_destinations(directory: Path, currents: list[Path], occupied: set[str]) -> list[Path]:
+    """Name related files together, so a collision renames all of them the same way."""
+    number = 1
+    while True:
+        marker = "" if number == 1 else f"__{number}"
+        candidates = []
+        for current in currents:
+            base = base_name(current.name)
+            candidates.append(directory / f"{base}{marker}{current.name[len(base):]}")
+        if not any(
+            path_key(candidate) in occupied or (candidate.exists() and candidate != current)
+            for candidate, current in zip(candidates, currents, strict=True)
+        ):
+            occupied.update(path_key(candidate) for candidate in candidates)
+            return candidates
         number += 1
-    occupied.add(candidate)
-    return candidate
 
 
-def destination(root: Path, row: sqlite3.Row, city: str | None, country: str | None, occupied: set[Path]) -> Path:
+def related_files(rows: list[sqlite3.Row]) -> list[list[sqlite3.Row]]:
+    """Group a photo with its RAW original, Live Photo clip and edit files; the photo is first."""
+    by_name: dict[tuple[Path, str], list[sqlite3.Row]] = defaultdict(list)
+    groups: list[list[sqlite3.Row]] = []
+    for row in rows:
+        if row["size_bytes"] == 0 or row["media_kind"] == "other":
+            groups.append([row])
+            continue
+        path = Path(row["relative_path"])
+        by_name[(path.parent, base_name(path.name).casefold())].append(row)
+
+    def is_raw(row: sqlite3.Row) -> bool:
+        return Path(row["path"]).suffix.lower() in RAW_EXTENSIONS
+
+    for members in by_name.values():
+        images = sorted((row for row in members if row["media_kind"] == "image"), key=is_raw)
+        videos = [row for row in members if row["media_kind"] == "video"]
+        main = (images or videos or members)[0]
+        group = [main]
+        for row in members:
+            if row is main:
+                continue
+            clip = row["media_kind"] == "video" and images and (row["duration_seconds"] or 0) <= LIVE_PHOTO_SECONDS
+            if row["media_kind"] == "sidecar" or clip or (row["media_kind"] == "image" and is_raw(row)):
+                group.append(row)
+            else:
+                # Same name but a photo or long video in its own right.
+                groups.append([row])
+        groups.append(group)
+    return groups
+
+
+def capture_year(group: list[sqlite3.Row]) -> str | None:
+    return next((row["captured_at"][:4] for row in group if row["captured_at"]), None)
+
+
+def album_years(groups: list[list[sqlite3.Row]]) -> dict[tuple[str, ...], str]:
+    """Return the year of each album whose dated files all agree on one."""
+    years: dict[tuple[str, ...], set[str]] = defaultdict(set)
+    for group in groups:
+        if year := capture_year(group):
+            years[album_folders(Path(group[0]["relative_path"]))].add(year)
+    return {album: found.pop() for album, found in years.items() if album and len(found) == 1}
+
+
+def destination_folder(root: Path, group: list[sqlite3.Row], years: dict[tuple[str, ...], str]) -> Path:
+    row = group[0]
     kind = row["media_kind"]
-    current = Path(row["path"])
     if row["size_bytes"] == 0:
-        return unique_destination(root / "Other files" / "Empty files", current.name, occupied, current)
+        return root / "Other files" / "Empty files"
     if kind == "sidecar":
-        return unique_destination(root / "Edits and sidecars", current.name, occupied, current)
+        return root / "Edits and sidecars"
     if row["filename_group"] == "screenshot":
-        return unique_destination(root / "Screenshots", current.name, occupied, current)
+        return root / "Screenshots"
     if kind not in {"image", "video"}:
-        return unique_destination(root / "Other files", current.name, occupied, current)
+        return root / "Other files"
     category = "Photos" if kind == "image" else "Videos"
-    year = row["captured_at"][:4] if row["captured_at"] else "Unknown date"
-    place = safe_name(f"{city} ({country})") if city else "No location"
-    return unique_destination(root / category / year / place, current.name, occupied, current)
+    album = album_folders(Path(row["relative_path"]))
+    year = capture_year(group) or years.get(album) or "Unknown date"
+    if album:
+        return (root / category / year).joinpath(*album)
+    located = next((member for member in group if member["nearest_city"]), None)
+    place = safe_name(f"{located['nearest_city']} ({located['country_code']})") if located else "No location"
+    return root / category / year / place
 
 
 def sort(source: Path, database: Path, apply: bool) -> tuple[int, Path]:
@@ -55,6 +161,7 @@ def sort(source: Path, database: Path, apply: bool) -> tuple[int, Path]:
         rows = connection.execute(
             """
             SELECT media.path, media.relative_path, media.media_kind, media.filename_group, media.size_bytes, media.captured_at,
+                   media.duration_seconds,
                    media.sha256, media.modified_at,
                    location.nearest_city, location.country_code
             FROM media_files AS media LEFT JOIN media_locations AS location
@@ -63,21 +170,29 @@ def sort(source: Path, database: Path, apply: bool) -> tuple[int, Path]:
             """,
             [scan_id],
         ).fetchall()
-    occupied: set[Path] = set()
+    occupied: set[str] = set()
     moves: list[tuple[Path, Path, sqlite3.Row]] = []
-    for row in rows:
-        origin = validate_file(Path(row["path"]), source, row["size_bytes"], row["sha256"], row["modified_at"])
-        if Path(row["relative_path"]) != origin.relative_to(source):
-            raise ValueError("Catalogue path does not match its relative path.")
-        target = destination(source, row, row["nearest_city"], row["country_code"], occupied)
-        if origin.resolve() != target.resolve():
-            destination_within(target, source)
-            moves.append((origin, target, row))
+    groups = related_files(rows)
+    years = album_years(groups)
+    for group in groups:
+        origins = []
+        for row in group:
+            origin = validate_file(Path(row["path"]), source, row["size_bytes"], row["sha256"], row["modified_at"])
+            if Path(row["relative_path"]) != origin.relative_to(source):
+                raise ValueError("Catalogue path does not match its relative path.")
+            origins.append(origin)
+        targets = unique_destinations(destination_folder(source, group, years), origins, occupied)
+        for origin, target, row in zip(origins, targets, group, strict=True):
+            if origin.resolve() != target.resolve():
+                destination_within(target, source)
+                moves.append((origin, target, row))
 
     run_id = datetime.now(timezone.utc).strftime("sort-%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
     undo_root = source.parent / f"{source.name}-photo-curator-undo" / run_id
     if not apply:
         print(f"Dry run: {len(moves):,} files would be reorganized directly inside {source}")
+        for origin, target, _ in moves:
+            print(f"  {origin.relative_to(source)} -> {target.relative_to(source)}")
         print(f"Undo log would be written to {undo_root / 'undo_log.json'}")
         return len(moves), undo_root
 
@@ -100,7 +215,13 @@ def sort(source: Path, database: Path, apply: bool) -> tuple[int, Path]:
         write_log()
         if number % 250 == 0 or number == len(moves):
             print(f"Moved {number:,} / {len(moves):,} files")
+    # Remove only the folders these moves emptied, never the library itself.
+    for folder in {origin.parent for origin, _, _ in moves}:
+        while folder != source and folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()
+            folder = folder.parent
     print(f"Reorganized {len(completed):,} files. Undo log: {undo_root / 'undo_log.json'}")
+    print("To put everything back, run scripts/undo_moves.py with this --source and the undo log as --log.")
     return len(completed), undo_root
 
 
