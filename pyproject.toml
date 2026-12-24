@@ -8,16 +8,15 @@ version = "0.1.0"
 description = "A local-first, read-only photo library audit tool."
 requires-python = ">=3.11"
 dependencies = [
+  "numpy>=2,<3",
   "Pillow>=11,<12",
   "pillow-heif>=1,<2",
 ]
 
 [project.optional-dependencies]
-# NumPy is needed by the visual-grouping unit tests, but the full local-GPU
-# stack remains opt-in under the `vision` extra.
-dev = ["numpy>=2,<3", "pytest>=8,<9"]
+# The full local-GPU stack remains opt-in under the `vision` extra.
+dev = ["pytest>=8,<9"]
 vision = [
-  "numpy>=2,<3",
   "open-clip-torch>=3,<4",
   "safetensors>=0.8,<1",
   "torch>=2.11,<2.12",

@@ -16,6 +16,7 @@ import numpy as np
 import torch
 from PIL import Image, UnidentifiedImageError
 from pillow_heif import register_heif_opener
+from scan_media import RAW_EXTENSIONS
 from vision_model import load_model
 
 register_heif_opener()
@@ -57,7 +58,10 @@ def latest_scan_id(connection: sqlite3.Connection) -> int:
 
 
 def pending_image_paths(connection: sqlite3.Connection, scan_id: int, model_id: str, limit: int | None) -> list[str]:
-    query = """
+    # A RAW file only exposes its small preview here. Comparing that could make
+    # cleanup prefer the JPEG and set the RAW original aside, so leave RAW out.
+    raw = ", ".join(f"'{extension}'" for extension in sorted(RAW_EXTENSIONS))
+    query = f"""
         SELECT media.path
         FROM media_files AS media
         LEFT JOIN image_embeddings AS embedding
@@ -70,6 +74,7 @@ def pending_image_paths(connection: sqlite3.Connection, scan_id: int, model_id: 
          AND failure.model_name = ?
         WHERE media.scan_id = ?
           AND media.media_kind = 'image'
+          AND media.extension NOT IN ({raw})
           AND embedding.path IS NULL
           AND failure.path IS NULL
         ORDER BY media.relative_path

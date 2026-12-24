@@ -14,7 +14,7 @@ It is designed for the very common problem of a large, unsorted collection copie
 - finds byte-for-byte duplicates with SHA-256 hashes
 - uses an optional local AI model on CPU or CUDA to search by description and suggest high-confidence visual duplicates
 - reads capture dates and GPS coordinates, then assigns offline city labels
-- organises files into a clear date and location layout
+- organises files into a clear date, album, and location layout, and can put them back
 - moves unwanted files only to a recoverable sibling folder, with an undo log
 
 ## Safety model
@@ -98,7 +98,11 @@ For example, a source at `/mnt/data/photos` creates recovery folders such as `/m
 
 ## Quick start: organise by date and location
 
-The organiser uses only embedded GPS coordinates and the offline GeoNames `cities500` data. Files without a reliable date or location are still placed in predictable folders.
+The organiser sorts by the date a photo was taken. It reads the camera's "taken" date first, then a date in the file name (for example `IMG-20230805-WA0012.jpg`), and only then the file's last-changed date. Video dates come from the video file and are usually stored in UTC.
+
+Folders you named yourself are kept as albums under the year. Folder names made by devices and apps (`DCIM`, `100APPLE`, `Camera`, `Downloads`, plain dates) are not albums. Photos outside an album are grouped by the nearest town, using only embedded GPS coordinates and the offline GeoNames `cities500` data. Files without a date or location still land in predictable folders.
+
+A photo stays with the files that belong to it: its RAW original (`.dng`, `.nef`, `.cr2`, and similar), its Live Photo clip (a video of at most five seconds with the same name), and its edit files (`.aae`, `.xmp`). If one of them has to be renamed to avoid a clash, all of them are renamed the same way.
 
 ```bash
 uv run python scripts/download_geodata.py
@@ -118,13 +122,25 @@ The resulting layout is:
 ```text
 photo-library/
 ├── Photos/2024/Bratislava (SK)/
+├── Photos/2024/Wedding of Jana/
 ├── Videos/2024/No location/
 ├── Screenshots/
 ├── Edits and sidecars/
 └── Other files/
 ```
 
-Each organisation run writes an undo log to a sibling `*-photo-curator-undo/` directory.
+An album whose dated files span several years is split across those years. Folders the sort leaves empty are removed. Each organisation run writes an undo log to a sibling `*-photo-curator-undo/` directory.
+
+## Undo a sort or a cleanup
+
+Every run that moves files prints the path of its `undo_log.json`. To put the files back, preview first, then add `--apply`:
+
+```bash
+uv run python scripts/undo_moves.py --source "/path/to/photo-library" --log "/path/to/undo_log.json"
+uv run python scripts/undo_moves.py --source "/path/to/photo-library" --log "/path/to/undo_log.json" --apply
+```
+
+It works for sorting and for duplicate cleanup. It never overwrites: if another file now sits at the original place, that file is skipped and reported. Scan again afterwards.
 
 ## Optional: local visual-duplicate review
 
