@@ -142,6 +142,17 @@ uv run python scripts/undo_moves.py --source "/path/to/photo-library" --log "/pa
 
 It works for sorting and for duplicate cleanup. It never overwrites: if another file now sits at the original place, that file is skipped and reported. Scan again afterwards.
 
+## Plan a sort inside Proton Drive, without downloading
+
+If the library lives in Proton Drive, the plan can be made from Proton's own listing. Proton stores the date taken, the GPS position, and a content fingerprint with each uploaded photo, so no photo is downloaded. This needs Proton's official [`proton-drive` command-line tool](https://proton.me/support/drive-cli), signed in once with `proton-drive auth login`. This project never signs in to Proton itself.
+
+```bash
+uv run python scripts/download_geodata.py
+uv run python scripts/drive_sort.py plan --drive "/my-files/pictures"
+```
+
+The command only lists folders. It prints how many files have a date from Proton, from the file name, or none; how many are exact copies; and the folders the sort would create. The full list of moves is written to `data/drive_sort_plan.json`. It uses the same rules as sorting a folder on disk. **It changes nothing in Proton Drive**; carrying out the plan is not part of this command.
+
 ## Optional: local visual-duplicate review
 
 This stage runs an OpenCLIP vision model locally. It prepares a local browser page where you can accept the recommended keeper, choose a different keeper, keep all, or remove a whole group to recovery.

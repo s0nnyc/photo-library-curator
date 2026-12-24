@@ -67,8 +67,11 @@ def path_key(path: Path) -> str:
     return unicodedata.normalize("NFC", str(path)).casefold()
 
 
-def unique_destinations(directory: Path, currents: list[Path], occupied: set[str]) -> list[Path]:
-    """Name related files together, so a collision renames all of them the same way."""
+def unique_destinations(directory: Path, currents: list[Path], occupied: set[str], exists=Path.exists) -> list[Path]:
+    """Name related files together, so a collision renames all of them the same way.
+
+    `exists` answers whether a path is already taken; Proton Drive planning passes its own.
+    """
     number = 1
     while True:
         marker = "" if number == 1 else f"__{number}"
@@ -77,7 +80,7 @@ def unique_destinations(directory: Path, currents: list[Path], occupied: set[str
             base = base_name(current.name)
             candidates.append(directory / f"{base}{marker}{current.name[len(base):]}")
         if not any(
-            path_key(candidate) in occupied or (candidate.exists() and candidate != current)
+            path_key(candidate) in occupied or (exists(candidate) and candidate != current)
             for candidate, current in zip(candidates, currents, strict=True)
         ):
             occupied.update(path_key(candidate) for candidate in candidates)
