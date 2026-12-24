@@ -66,6 +66,10 @@ def test_file_already_at_its_destination_stays(tmp_path: Path) -> None:
     ("Trip (SK)/a.jpg", ("Trip - SK",)),
     ("Photos/2019/Bratislava (SK)/a.jpg", ()),
     ("Photos/2019/Italy/Rome/a.jpg", ("Italy", "Rome")),
+    ("2019/Riga (LV)/a.jpg", ()),
+    ("Unknown date/No location/a.jpg", ()),
+    ("2019/Riga (LV)/Wedding/a.jpg", ("Wedding",)),
+    ("Photos/2019/No location/Wedding/a.jpg", ("Wedding",)),
 ])
 def test_album_folders(path: str, album: tuple[str, ...]) -> None:
     assert album_folders(Path(path)) == album

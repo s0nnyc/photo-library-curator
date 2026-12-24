@@ -39,15 +39,26 @@ def is_generic(folder: str) -> bool:
     return name in GENERIC_FOLDERS or bool(CAMERA_FOLDER.fullmatch(name) or DATE_FOLDER.fullmatch(name))
 
 
+def organised(folders: tuple[str, ...]) -> tuple[str | None, str | None, tuple[str, ...]]:
+    """Split folders an earlier sort made into (year, place label, the folders below them).
+
+    Both `Photos/2019/Riga (LV)/` and, when the library is the old `Photos` folder itself,
+    `2019/Riga (LV)/` are recognised. `Unknown date` and `No location` come back as None.
+    """
+    start = 1 if folders and folders[0] in {"Photos", "Videos"} else 0
+    if len(folders) <= start or not re.fullmatch(r"\d{4}|Unknown date", folders[start]):
+        return None, None, folders
+    year = folders[start] if folders[start] != "Unknown date" else None
+    rest = folders[start + 1:]
+    if rest and (rest[0] == "No location" or PLACE_FOLDER.fullmatch(rest[0])):
+        return year, rest[0] if rest[0] != "No location" else None, rest[1:]
+    return year, None, rest
+
+
 def album_folders(relative_path: Path) -> tuple[str, ...]:
     """Return the folders a person named, without device, date and place folders."""
-    folders = relative_path.parts[:-1]
-    if len(folders) >= 2 and folders[0] in {"Photos", "Videos"} and re.fullmatch(r"\d{4}|Unknown date", folders[1]):
-        # Already organised: a place label is ours, anything else is an album.
-        folders = folders[2:]
-        if folders and PLACE_FOLDER.fullmatch(folders[0]):
-            folders = folders[1:]
-    albums = [folder for folder in folders if not is_generic(folder)]
+    # In an organised library a place label is ours; anything below it is an album.
+    albums = [folder for folder in organised(relative_path.parts[:-1])[2] if not is_generic(folder)]
     if albums and (place := PLACE_FOLDER.fullmatch(albums[0])):
         # An album called "Trip (SK)" must not look like a place label next time.
         albums[0] = f"{place[1]} - {place[2]}"
@@ -133,7 +144,13 @@ def album_years(groups: list[list[sqlite3.Row]]) -> dict[tuple[str, ...], str]:
     return {album: found.pop() for album, found in years.items() if album and len(found) == 1}
 
 
-def destination_folder(root: Path, group: list[sqlite3.Row], years: dict[tuple[str, ...], str]) -> Path:
+def destination_folder(
+    root: Path, group: list[sqlite3.Row], years: dict[tuple[str, ...], str], *, category_folders: bool = True,
+) -> Path:
+    """Return the folder a photo and its related files belong in.
+
+    Without `category_folders` the library is itself the photo folder: years sit at its top.
+    """
     row = group[0]
     kind = row["media_kind"]
     if row["size_bytes"] == 0:
@@ -144,14 +161,17 @@ def destination_folder(root: Path, group: list[sqlite3.Row], years: dict[tuple[s
         return root / "Screenshots"
     if kind not in {"image", "video"}:
         return root / "Other files"
-    category = "Photos" if kind == "image" else "Videos"
-    album = album_folders(Path(row["relative_path"]))
-    year = capture_year(group) or years.get(album) or "Unknown date"
+    base = root / ("Photos" if kind == "image" else "Videos") if category_folders else root
+    relative = Path(row["relative_path"])
+    album = album_folders(relative)
+    # What an earlier sort worked out is kept when nothing better is known now.
+    old_year, old_place, _ = organised(relative.parts[:-1])
+    year = capture_year(group) or years.get(album) or old_year or "Unknown date"
     if album:
-        return (root / category / year).joinpath(*album)
+        return (base / year).joinpath(*album)
     located = next((member for member in group if member["nearest_city"]), None)
-    place = safe_name(f"{located['nearest_city']} ({located['country_code']})") if located else "No location"
-    return root / category / year / place
+    place = old_place or (safe_name(f"{located['nearest_city']} ({located['country_code']})") if located else "No location")
+    return base / year / place
 
 
 def sort(source: Path, database: Path, apply: bool) -> tuple[int, Path]:

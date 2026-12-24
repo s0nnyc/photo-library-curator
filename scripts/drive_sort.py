@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 from collections import Counter, defaultdict
@@ -144,16 +145,22 @@ def build_plan(root: str, rows: list[dict[str, object]], unreadable: int = 0) ->
     occupied: set[str] = set()
     groups = related_files(rows)
     years = album_years(groups)
+    # A Drive folder that an earlier sort filled has years at its top and no Photos folder.
+    tops = [PurePosixPath(str(row["relative_path"])).parts[0] for row in rows]
+    by_year = sum(bool(re.fullmatch(r"\d{4}|Unknown date", top)) for top in tops)
+    flat = not {"Photos", "Videos"} & set(tops) and by_year * 2 > len(rows)
     moves: list[dict[str, object]] = []
     folders: Counter[str] = Counter()
+    routes: Counter[tuple[str, str]] = Counter()
     for group in groups:
         origins = [PurePosixPath(str(row["path"])) for row in group]
         targets = unique_destinations(
-            destination_folder(base, group, years), origins, occupied, exists=lambda path: path_key(path) in taken,
+            destination_folder(base, group, years, category_folders=not flat), origins, occupied, exists=lambda path: path_key(path) in taken,
         )
         for origin, target, row in zip(origins, targets, group, strict=True):
             folders[str(target.parent.relative_to(base))] += 1
             if origin != target:
+                routes[(str(origin.parent.relative_to(base)), str(target.parent.relative_to(base)))] += 1
                 moves.append({
                     "source": str(origin), "destination": str(target), "uid": row["uid"],
                     "size_bytes": row["size_bytes"], "sha1": row["sha1"],
@@ -177,12 +184,15 @@ def build_plan(root: str, rows: list[dict[str, object]], unreadable: int = 0) ->
             "date_from_file_name": sum(row["date_source"] == "file name" for row in media),
             "no_date": sum(row["date_source"] is None for row in media),
             "with_place": sum(row["nearest_city"] is not None for row in media),
+            "with_fingerprint": sum(bool(row["sha1"]) for row in media),
             "exact_copies": len(extra),
             "exact_copy_bytes": sum(int(row["size_bytes"] or 0) for row in extra),
             "unreadable_entries": unreadable,
             "files_to_move": len(moves),
         },
+        "years_at_top": flat,
         "folders": dict(sorted(folders.items())),
+        "routes": [{"from": start, "to": end, "files": count} for (start, end), count in routes.most_common()],
         "moves": moves,
     }
 
@@ -194,10 +204,17 @@ def describe(plan: dict[str, object], shown: int = 40) -> None:
     print(f"Date taken stored by Proton: {summary['date_from_proton']:,} of {media:,}. "
           f"From the file name: {summary['date_from_file_name']:,}. No date: {summary['no_date']:,}.")
     print(f"With a town from GPS: {summary['with_place']:,}.")
-    print(f"Exact copies of another file: {summary['exact_copies']:,} ({summary['exact_copy_bytes'] / 1024**3:.2f} GiB). They are only counted here.")
+    print(f"Exact copies of another file: {summary['exact_copies']:,} ({summary['exact_copy_bytes'] / 1024**3:.2f} GiB), "
+          f"judged from the fingerprint Proton stores for {summary['with_fingerprint']:,} files. They are only counted here.")
     if summary["unreadable_entries"]:
         print(f"Entries Proton could not name, left alone: {summary['unreadable_entries']:,}.")
     print(f"Files that would move: {summary['files_to_move']:,}. Nothing has been moved.")
+    if plan["years_at_top"]:
+        print("This folder is already sorted by year, so the year folders stay at its top.")
+    if plan["routes"]:
+        print(f"\nWhere the moved files go (the {min(shown, len(plan['routes']))} largest of {len(plan['routes']):,} routes):")
+        for route in plan["routes"][:shown]:
+            print(f"  {route['files']:>7,}  {route['from']}  ->  {route['to']}")
     folders = sorted(plan["folders"].items(), key=lambda item: (-item[1], item[0]))
     print(f"\nFolders after sorting ({len(folders):,}; the {min(shown, len(folders))} largest):")
     for folder, count in folders[:shown]:

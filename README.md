@@ -151,7 +151,7 @@ uv run python scripts/download_geodata.py
 uv run python scripts/drive_sort.py plan --drive "/my-files/pictures"
 ```
 
-The command only lists folders. It prints how many files have a date from Proton, from the file name, or none; how many are exact copies; and the folders the sort would create. The full list of moves is written to `data/drive_sort_plan.json`. It uses the same rules as sorting a folder on disk. **It changes nothing in Proton Drive**; carrying out the plan is not part of this command.
+The command only lists folders. It prints how many files have a date from Proton, from the file name, or none; how many are exact copies; and the folders the sort would create. The full list of moves is written to `data/drive_sort_plan.json`. It uses the same rules as sorting a folder on disk. A Drive folder that an earlier sort already filled, with year folders at its top, keeps that shape: only files whose year or town is now known better are planned to move, and a year or town the earlier sort worked out is kept when Proton stores none. **It changes nothing in Proton Drive**; carrying out the plan is not part of this command.
 
 ## Optional: local visual-duplicate review
 
