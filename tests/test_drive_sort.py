@@ -2,7 +2,8 @@ import json
 
 import pytest
 
-from drive_sort import build_plan, list_drive
+import drive_sort
+from drive_sort import ToolFailure, build_plan, list_drive
 
 
 def node(name: str, *, folder: bool = False, taken: str | None = None, sha1: str | None = None, place=None, duration=None) -> dict:
@@ -108,3 +109,42 @@ def test_a_drive_already_sorted_by_year_keeps_what_the_earlier_sort_knew() -> No
     }
     assert plan["routes"][0].keys() == {"from", "to", "files"}
     assert plan["summary"]["with_fingerprint"] == 7
+
+
+def test_a_passing_failure_is_tried_again_and_a_lasting_one_stops(monkeypatch) -> None:
+    waits: list[int] = []
+    monkeypatch.setattr(drive_sort.time, "sleep", waits.append)
+    calls = {"count": 0}
+
+    def flaky(tool: str, arguments: list[str]) -> str:
+        calls["count"] += 1
+        if calls["count"] in {2, 3}:
+            raise ToolFailure("proton-drive failed: too many requests")
+        return fake_tool(tool, arguments)
+
+    rows, _ = list_drive("proton-drive", "/my-files/pictures", flaky)
+    assert len(rows) == 9 and waits == [10, 60]
+
+    def broken(tool: str, arguments: list[str]) -> str:
+        raise ToolFailure("proton-drive failed: offline")
+
+    waits.clear()
+    with pytest.raises(ToolFailure, match="offline"):
+        list_drive("proton-drive", "/my-files/pictures", broken)
+    assert waits == [10, 60, 180]
+
+
+def test_the_error_shows_what_the_tool_said_not_its_frame(tmp_path, monkeypatch) -> None:
+    class Done:
+        returncode = 1
+        stdout = ""
+        stderr = "=====\nToo many requests\nPlease retry later\n=====\n"
+
+    monkeypatch.setattr(drive_sort.shutil, "which", lambda tool: tool)
+    monkeypatch.setattr(drive_sort.subprocess, "run", lambda *args, **kwargs: Done())
+    with pytest.raises(ToolFailure, match="Too many requests . Please retry later"):
+        drive_sort.run_tool("proton-drive", ["filesystem", "list"])
+    Done.stderr = "Node not found: pictures"
+    with pytest.raises(ValueError, match="capital letters") as stopped:
+        drive_sort.run_tool("proton-drive", ["filesystem", "list"])
+    assert not isinstance(stopped.value, ToolFailure)
