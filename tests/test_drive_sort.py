@@ -82,3 +82,29 @@ def test_a_sorted_drive_needs_no_moves_and_clashes_get_a_number() -> None:
 def test_unreadable_listing_stops_with_a_plain_message() -> None:
     with pytest.raises(ValueError, match="could not be read"):
         list_drive("proton-drive", "/my-files", lambda tool, arguments: "Please sign in")
+
+
+def test_a_drive_already_sorted_by_year_keeps_what_the_earlier_sort_knew() -> None:
+    def row(path: str, taken: str | None = None, city: str | None = None) -> dict:
+        return {
+            "path": "/root/" + path, "relative_path": path, "media_kind": "image", "filename_group": "other",
+            "size_bytes": 10, "sha1": path, "uid": path, "captured_at": taken, "date_source": "proton" if taken else None,
+            "duration_seconds": None, "nearest_city": city, "country_code": "SK" if city else None, "latitude": None, "longitude": None,
+        }
+    plan = build_plan("/root", [
+        row("2019/Riga (LV)/stays.jpg", "2019-05-01T10:00:00"),
+        row("2019/Riga (LV)/no-gps-or-date-in-proton.jpg"),
+        row("2015/No location/no-date-in-proton.jpg"),
+        row("2015/No location/town-now-known.jpg", "2015-05-01T10:00:00", "Bratislava"),
+        row("2024/No location/edited-later.jpg", "2019-07-14T10:00:00"),
+        row("Unknown date/No location/IMG-20230805-WA0012.jpg", "2023-08-05T00:00:00"),
+        row("Unknown date/No location/still-unknown.jpg"),
+    ])
+    assert plan["years_at_top"]
+    assert {move["source"][6:]: move["destination"][6:] for move in plan["moves"]} == {
+        "2015/No location/town-now-known.jpg": "2015/Bratislava (SK)/town-now-known.jpg",
+        "2024/No location/edited-later.jpg": "2019/No location/edited-later.jpg",
+        "Unknown date/No location/IMG-20230805-WA0012.jpg": "2023/No location/IMG-20230805-WA0012.jpg",
+    }
+    assert plan["routes"][0].keys() == {"from", "to", "files"}
+    assert plan["summary"]["with_fingerprint"] == 7
