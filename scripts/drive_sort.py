@@ -11,6 +11,7 @@ import json
 import re
 import shutil
 import subprocess
+import time
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -19,7 +20,12 @@ from scan_media import date_from_filename, filename_group, media_kind
 from sort_library import album_years, destination_folder, path_key, related_files, unique_destinations
 
 LIST_TIMEOUT = 600
+RETRY_WAITS = (10, 60, 180)  # seconds before the second, third and fourth try of one listing
 SIGN_IN = 'If you are not signed in, run "proton-drive auth login" once.'
+
+
+class ToolFailure(ValueError):
+    """proton-drive ran but did not answer usefully; trying again may help."""
 
 
 def run_tool(tool: str, arguments: list[str]) -> str:
@@ -33,11 +39,29 @@ def run_tool(tool: str, arguments: list[str]) -> str:
             timeout=LIST_TIMEOUT, stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired as error:
-        raise ValueError(f"proton-drive gave no answer after {LIST_TIMEOUT} seconds.") from error
+        raise ToolFailure(f"proton-drive gave no answer after {LIST_TIMEOUT} seconds.") from error
     if done.returncode:
-        detail = (done.stderr.strip() or done.stdout.strip()).splitlines()[-1:] or ["no message"]
-        raise ValueError(f"proton-drive failed: {detail[0][:300]}. {SIGN_IN}")
+        # The tool may frame its message with lines of ==== or ----; keep the lines that say something.
+        lines = [line.strip() for line in (done.stderr.strip() or done.stdout.strip()).splitlines()]
+        said = [line for line in lines if any(character.isalnum() for character in line)]
+        detail = " | ".join(said[-4:])[:600] or "no message"
+        if "not found" in detail.lower():
+            raise ValueError(f"proton-drive failed: {detail}. Check the folder name, including capital letters.")
+        raise ToolFailure(f"proton-drive failed: {detail}. {SIGN_IN}")
     return done.stdout
+
+
+def patiently(run, tool: str, arguments: list[str]) -> str:
+    """Run proton-drive, trying again after a pause when it fails for a passing reason."""
+    for wait in (*RETRY_WAITS, None):
+        try:
+            return run(tool, arguments)
+        except ToolFailure as error:
+            if wait is None:
+                raise
+            print(f"{error}\nTrying again in {wait} seconds.", flush=True)
+            time.sleep(wait)
+    raise AssertionError("unreachable")
 
 
 def field(mapping: object, *names: str) -> object:
@@ -65,7 +89,7 @@ def number(value: object) -> float | None:
 
 def list_folder(tool: str, drive_path: str, run=run_tool) -> tuple[list[str], list[dict[str, object]], int]:
     """Return the folder names, file details and unreadable entries of one Drive folder."""
-    output = run(tool, ["filesystem", "list", "--json", drive_path])
+    output = patiently(run, tool, ["filesystem", "list", "--json", drive_path])
     try:
         # The list itself, whatever notice is printed around it.
         nodes = json.loads(output[output.index("["):output.rindex("]") + 1])
